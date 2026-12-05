@@ -15027,88 +15027,59 @@ impl<'a> Parser<'a> {
 
         // Now check for filter after count quantifier: [expression]
         // This allows: A{2,3}[filter] as well as A[filter]
-        if let PatternExpression::Count {
-            pattern,
-            min_count,
-            max_count,
-        } = term
-        {
-            // If there's a count, check for filter after it
-            if self.consume_token(&Token::LBracket) {
-                let filter_expr = self.parse_expr()?;
-                self.expect_token(&Token::RBracket)?;
+        if self.consume_token(&Token::LBracket) {
+            let filter_expr = self.parse_expr()?;
+            self.expect_token(&Token::RBracket)?;
+            return self.attach_pattern_filter(term, filter_expr);
+        }
+        Ok(term)
+    }
 
-                // Unwrap the stream inside and add filter to it
-                if let PatternExpression::Stream {
-                    alias,
-                    stream_name,
-                    filter: _,
-                } = *pattern
-                {
-                    return Ok(PatternExpression::Count {
-                        pattern: Box::new(PatternExpression::Stream {
-                            alias,
-                            stream_name,
-                            filter: Some(Box::new(filter_expr)),
-                        }),
-                        min_count,
-                        max_count,
-                    });
-                }
-            }
-            Ok(PatternExpression::Count {
-                pattern,
-                min_count,
-                max_count,
-            })
-        } else if let PatternExpression::Stream {
-            alias,
-            stream_name,
-            filter: None,
-        } = &term
-        {
-            // No count, but check for filter on plain stream
-            if self.consume_token(&Token::LBracket) {
-                let filter_expr = self.parse_expr()?;
-                self.expect_token(&Token::RBracket)?;
-                return Ok(PatternExpression::Stream {
-                    alias: alias.clone(),
-                    stream_name: stream_name.clone(),
-                    filter: Some(Box::new(filter_expr)),
-                });
-            }
-            Ok(term)
-        } else if let PatternExpression::Every { pattern } = term {
-            // EVERY wrapping - need to check for filter on inner pattern
-            if let PatternExpression::Stream {
+    /// Put `filter` on the single stream inside `pattern`, looking through a count,
+    /// EVERY and parentheses, so `EVERY A{2}[v > 10]` and `(e1=A){2}[v > 10]` both
+    /// filter A.
+    ///
+    /// Fails when `pattern` holds no single stream, or that stream already has a
+    /// filter, so a filter is never dropped silently.
+    fn attach_pattern_filter(
+        &self,
+        pattern: PatternExpression,
+        filter: Expr,
+    ) -> Result<PatternExpression, ParserError> {
+        let wrap = |inner: Box<PatternExpression>| -> Result<Box<PatternExpression>, ParserError> {
+            Ok(Box::new(
+                self.attach_pattern_filter(*inner, filter.clone())?,
+            ))
+        };
+        match pattern {
+            PatternExpression::Stream {
                 alias,
                 stream_name,
                 filter: None,
-            } = *pattern
-            {
-                if self.consume_token(&Token::LBracket) {
-                    let filter_expr = self.parse_expr()?;
-                    self.expect_token(&Token::RBracket)?;
-                    return Ok(PatternExpression::Every {
-                        pattern: Box::new(PatternExpression::Stream {
-                            alias,
-                            stream_name,
-                            filter: Some(Box::new(filter_expr)),
-                        }),
-                    });
-                }
-                Ok(PatternExpression::Every {
-                    pattern: Box::new(PatternExpression::Stream {
-                        alias,
-                        stream_name,
-                        filter: None,
-                    }),
-                })
-            } else {
-                Ok(PatternExpression::Every { pattern })
-            }
-        } else {
-            Ok(term)
+            } => Ok(PatternExpression::Stream {
+                alias,
+                stream_name,
+                filter: Some(Box::new(filter)),
+            }),
+            PatternExpression::Count {
+                pattern,
+                min_count,
+                max_count,
+            } => Ok(PatternExpression::Count {
+                pattern: wrap(pattern)?,
+                min_count,
+                max_count,
+            }),
+            PatternExpression::Every { pattern } => Ok(PatternExpression::Every {
+                pattern: wrap(pattern)?,
+            }),
+            PatternExpression::Grouped { pattern } => Ok(PatternExpression::Grouped {
+                pattern: wrap(pattern)?,
+            }),
+            _ => parser_err!(
+                "A pattern filter must follow a single stream with no filter of its own, as in e1=A[v > 10] or e1=A{2}[v > 10]",
+                self.peek_token().span.start
+            ),
         }
     }
 
